@@ -9,6 +9,7 @@ struct Move {
 struct Position {
     array<char, 64> board{}; // '.' empty, white uppercase, black lowercase
     bool whiteToMove = true;
+    uint64_t hash = 0;
 };
 
 static const int MATE_SCORE = 10000;
@@ -24,6 +25,49 @@ string square_to_coord(int sq){
     s += char('a' + file_of(sq));
     s += char('1' + rank_of(sq));
     return s;
+}
+
+int piece_index(char p){
+    switch (p) {
+        case 'P': return 0;
+        case 'N': return 1;
+        case 'B': return 2;
+        case 'R': return 3;
+        case 'Q': return 4;
+        case 'K': return 5;
+        case 'p': return 6;
+        case 'n': return 7;
+        case 'b': return 8;
+        case 'r': return 9;
+        case 'q': return 10;
+        case 'k': return 11;
+        default: return -1;
+    }
+}
+
+array<array<uint64_t, 64>, 12> zobrist;
+uint64_t sideKey = 0;
+
+void init_zobrist(){
+    std::mt19937_64 rng(0xC0DE1234C0DE5678ULL);
+    for (int p=0; p<12; p++) {
+        for (int sq=0; sq<64; sq++) {
+            zobrist[p][sq] = rng();
+        }
+    }
+    sideKey = rng();
+}
+
+uint64_t compute_hash(const Position &pos){
+    uint64_t h = 0;
+    for (int sq=0; sq<64; sq++) {
+        char p = pos.board[sq];
+        if (p == '.') continue;
+        int idx = piece_index(p);
+        if (idx >= 0) h ^= zobrist[idx][sq];
+    }
+    if (!pos.whiteToMove) h ^= sideKey;
+    return h;
 }
 
 Position parse_fen(const string &fen){
@@ -51,6 +95,7 @@ Position parse_fen(const string &fen){
     if (i < (int)fen.size()) {
         pos.whiteToMove = (fen[i] == 'w');
     }
+    pos.hash = compute_hash(pos);
     return pos;
 }
 
@@ -210,6 +255,7 @@ vector<Move> generate_pseudo_moves(const Position &pos){
 Position make_move(const Position &pos, const Move &m){
     Position npos = pos;
     char p = npos.board[m.from];
+    char captured = npos.board[m.to];
     npos.board[m.from] = '.';
     if (m.promo && (p=='P' || p=='p')) {
         char promoted = m.promo;
@@ -219,6 +265,18 @@ Position make_move(const Position &pos, const Move &m){
         npos.board[m.to] = p;
     }
     npos.whiteToMove = !pos.whiteToMove;
+    // update hash
+    npos.hash = pos.hash;
+    int pidx = piece_index(p);
+    if (pidx >= 0) npos.hash ^= zobrist[pidx][m.from];
+    if (captured != '.') {
+        int cidx = piece_index(captured);
+        if (cidx >= 0) npos.hash ^= zobrist[cidx][m.to];
+    }
+    char placed = npos.board[m.to];
+    int placedIdx = piece_index(placed);
+    if (placedIdx >= 0) npos.hash ^= zobrist[placedIdx][m.to];
+    npos.hash ^= sideKey;
     return npos;
 }
 
@@ -235,36 +293,107 @@ vector<Move> generate_legal_moves(const Position &pos){
     return res;
 }
 
-struct SearchResult {
-    int score;
-    vector<Move> line;
+struct TTEntry {
+    int depth = -1;
+    int score = 0;
+    char flag = 0; // 0 exact, 1 lower, 2 upper
+    Move best{ -1, -1, 0 };
 };
 
-SearchResult negamax(const Position &pos, int depth, int ply, int alpha, int beta){
+unordered_map<uint64_t, TTEntry> tt;
+
+int to_tt_score(int score, int ply){
+    if (score > MATE_SCORE/2) return score + ply;
+    if (score < -MATE_SCORE/2) return score - ply;
+    return score;
+}
+
+int from_tt_score(int score, int ply){
+    if (score > MATE_SCORE/2) return score - ply;
+    if (score < -MATE_SCORE/2) return score + ply;
+    return score;
+}
+
+int piece_value(char p){
+    switch (tolower(p)) {
+        case 'p': return 100;
+        case 'n': return 300;
+        case 'b': return 320;
+        case 'r': return 500;
+        case 'q': return 900;
+        case 'k': return 10000;
+        default: return 0;
+    }
+}
+
+bool move_gives_check(const Position &pos, const Move &m){
+    Position npos = make_move(pos, m);
+    bool side = npos.whiteToMove; // side to move after move
+    int ksq = find_king(npos, side);
+    if (ksq == -1) return false;
+    return is_square_attacked(npos, ksq, !side);
+}
+
+int negamax(const Position &pos, int depth, int ply, int alpha, int beta){
+    int alphaOrig = alpha;
+    auto it = tt.find(pos.hash);
+    if (it != tt.end() && it->second.depth >= depth) {
+        int ttScore = from_tt_score(it->second.score, ply);
+        if (it->second.flag == 0) return ttScore;
+        if (it->second.flag == 1) alpha = max(alpha, ttScore);
+        else if (it->second.flag == 2) beta = min(beta, ttScore);
+        if (alpha >= beta) return ttScore;
+    }
+
     auto legal = generate_legal_moves(pos);
     bool white = pos.whiteToMove;
     if (legal.empty()) {
         int ksq = find_king(pos, white);
         bool inCheck = (ksq != -1) && is_square_attacked(pos, ksq, !white);
-        if (inCheck) return {-MATE_SCORE + ply, {}}; // checkmated
-        return {0, {}}; // stalemate
+        if (inCheck) return -MATE_SCORE + ply; // checkmated
+        return 0; // stalemate
     }
-    if (depth == 0) return {0, {}};
+    if (depth == 0) return 0;
 
-    SearchResult best{ -MATE_SCORE, {} };
+    // Move ordering: TT move first, then captures/checks/promotions.
+    vector<pair<int, Move>> ordered;
+    ordered.reserve(legal.size());
+    Move ttMove = (it != tt.end()) ? it->second.best : Move{-1,-1,0};
     for (auto &m : legal) {
+        int score = 0;
+        if (m.from == ttMove.from && m.to == ttMove.to && m.promo == ttMove.promo) score += 100000;
+        char captured = pos.board[m.to];
+        if (captured != '.') score += 10000 + piece_value(captured);
+        if (m.promo) score += 9000;
+        if (move_gives_check(pos, m)) score += 5000;
+        ordered.push_back({-score, m});
+    }
+    sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b){ return a.first < b.first; });
+
+    int bestScore = -MATE_SCORE;
+    Move bestMove{ -1, -1, 0 };
+    for (auto &entry : ordered) {
+        const Move &m = entry.second;
         Position npos = make_move(pos, m);
-        SearchResult child = negamax(npos, depth-1, ply+1, -beta, -alpha);
-        int score = -child.score;
-        if (score > best.score) {
-            best.score = score;
-            best.line = child.line;
-            best.line.insert(best.line.begin(), m);
+        int score = -negamax(npos, depth-1, ply+1, -beta, -alpha);
+        if (score > bestScore) {
+            bestScore = score;
+            bestMove = m;
         }
         alpha = max(alpha, score);
         if (alpha >= beta) break;
     }
-    return best;
+
+    TTEntry store;
+    store.depth = depth;
+    store.score = to_tt_score(bestScore, ply);
+    store.best = bestMove;
+    if (bestScore <= alphaOrig) store.flag = 2; // upper
+    else if (bestScore >= beta) store.flag = 1; // lower
+    else store.flag = 0; // exact
+    tt[pos.hash] = store;
+
+    return bestScore;
 }
 
 string move_to_uci(const Move &m){
@@ -273,25 +402,44 @@ string move_to_uci(const Move &m){
     return s;
 }
 
-int main(){
-    string fen = "8/7p/2Rpp3/3Nk2p/5N1P/6P1/8/1Q2K3 w - - 0 1";
+int main(int argc, char **argv){
+    init_zobrist();
+    string fen = "3B4/8/2pk2b1/n1Nn1p2/1P3P2/2NR4/2P5/1K3B2 w - - 0 1";
+    int mateIn = 5;
+    if (const char* envFen = getenv("FEN")) fen = envFen;
+    if (const char* envMate = getenv("MATE_IN")) mateIn = max(1, atoi(envMate));
+    if (argc > 1) fen = argv[1];
+    if (argc > 2) mateIn = max(1, atoi(argv[2]));
     Position pos = parse_fen(fen);
-    int depth = 6; // 3 moves for white = 6 ply
-    SearchResult result = negamax(pos, depth, 0, -MATE_SCORE, MATE_SCORE);
+    int depth = mateIn * 2; // mate in N for white = 2N ply
+    int score = 0;
+    for (int d = 1; d <= depth; d++) {
+        score = negamax(pos, d, 0, -MATE_SCORE, MATE_SCORE);
+        if (score >= MATE_SCORE - d) break; // found mate within d ply
+    }
 
-    if (result.score >= MATE_SCORE - 5) {
-        cout << "Mate in 3 found. Line (UCI):\n";
-        int ply = 0;
-        for (auto &m : result.line) {
+    if (score >= MATE_SCORE - depth) {
+        cout << "Mate in " << mateIn << " found. Line (UCI):\n";
+        Position cur = pos;
+        for (int ply = 0; ply < depth; ply++) {
+            auto it = tt.find(cur.hash);
+            if (it == tt.end() || it->second.best.from == -1) break;
+            Move m = it->second.best;
+            // verify legal
+            auto legal = generate_legal_moves(cur);
+            bool ok = false;
+            for (auto &lm : legal) {
+                if (lm.from == m.from && lm.to == m.to && lm.promo == m.promo) { ok = true; break; }
+            }
+            if (!ok) break;
             cout << move_to_uci(m);
-            ply++;
-            if (ply % 2 == 1) cout << "  ";
+            if (ply % 2 == 0) cout << "  ";
             else cout << "\n";
-            if (ply >= 6) break;
+            cur = make_move(cur, m);
         }
-        if (ply % 2 == 1) cout << "\n";
+        if (depth % 2 == 1) cout << "\n";
     } else {
-        cout << "No forced mate in 3 found (within depth 6).\n";
+        cout << "No forced mate in " << mateIn << " found (within depth " << depth << ").\n";
     }
     return 0;
 }
