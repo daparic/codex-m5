@@ -1,7 +1,5 @@
 # M2-M5 solver
-```
-g++ -std=c++17 -O2 -Wall -Wextra -pedantic main.cpp -o mate
-```
+Solved by Codex in two attempts be explicitly giving the FEN string 
 
 # Usage
 ```
